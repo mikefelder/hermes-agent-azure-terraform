@@ -1,4 +1,4 @@
-# Hermes Agent on Azure
+# Terraform IaC for running Hermes Agent on Azure
 
 Terraform that runs the Hermes Agent container on **Azure Container Apps**, using
 **Microsoft Foundry** models for inference via **keyless Entra ID** (managed
