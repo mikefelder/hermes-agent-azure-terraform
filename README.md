@@ -2,7 +2,7 @@
 
 Terraform that runs the Hermes Agent container on **Azure Container Apps**, using
 **Microsoft Foundry** models for inference via **keyless Entra ID** (managed
-identity — no API keys stored). Your macOS & iOS Hermes apps connect to the
+identity no API keys stored). Your macOS & iOS Hermes apps connect to the
 container's HTTPS endpoint.
 
 This repository intentionally contains only Azure infrastructure and deployment
@@ -59,9 +59,9 @@ Then in the macOS / iOS Hermes app, connect to a remote gateway with the
 
 ## Image options
 
-- **Default (`build_image_from_source = false`)** — pulls the public
+- **Default (`build_image_from_source = false`)** pulls the public
   `nousresearch/hermes-agent` image. Fast; no ACR.
-- **Build from upstream (`build_image_from_source = true`)** — runs
+- **Build from upstream (`build_image_from_source = true`)** runs
   `az acr build` against `hermes_source_repository#hermes_source_ref` and pushes
   the result to a private ACR. Pin `hermes_source_ref` to a release tag for a
   reproducible deployment. Set `source_context_path` to a local Hermes checkout
@@ -101,6 +101,6 @@ variables. See the Hermes docs for each platform's required variables.
   `foundry_role_definition_names` only if that role exists in your tenant.
 - **GPT-5 / o-series models**: Hermes auto-routes these to the Responses API by
   name, so the default `gpt-5.5` works without changing `api_mode`. Newer
-  `gpt-5.6-*` variants are also available — set `model_name` / `model_version`
+  `gpt-5.6-*` variants are also available set `model_name` / `model_version`
   to switch.
 
