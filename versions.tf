@@ -18,7 +18,6 @@ terraform {
 }
 
 provider "azurerm" {
-  subscription_id = var.subscription_id
   # Org policy disables storage account keys; use Entra ID for data-plane ops.
   storage_use_azuread = true
   features {}

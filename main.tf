@@ -8,17 +8,6 @@ resource "random_string" "suffix" {
   special = false
 }
 
-# Fallback dashboard password + a stable secret for session signing.
-resource "random_password" "dashboard_password" {
-  length  = 24
-  special = false
-}
-
-resource "random_password" "dashboard_secret" {
-  length  = 48
-  special = false
-}
-
 locals {
   suffix = random_string.suffix.result
 
@@ -27,17 +16,48 @@ locals {
   foundry_name     = "${var.prefix}-foundry-${local.suffix}"
   foundry_base_url = "https://${local.foundry_name}.openai.azure.com/openai/v1"
 
-  acr_name     = "${var.prefix}acr${local.suffix}"
-  storage_name = "${var.prefix}st${local.suffix}"
+  acr_name       = "${var.prefix}acr${local.suffix}"
+  storage_name   = "${var.prefix}st${local.suffix}"
+  key_vault_name = "${var.prefix}-kv-${local.suffix}"
 
   # Named ingress allow rules (adding any Allow rule denies all other sources).
-  ingress_allow = { for i, cidr in var.allowed_ingress_ips : "allow-${i}" => cidr }
+  ingress_allow = var.allow_unrestricted_ingress ? {} : {
+    for i, cidr in var.allowed_ingress_ips : "allow-${i}" => cidr
+  }
+
+  tailscale_container_secret_name = "tailscale-oauth-client-secret"
+  tailscale_service_id            = "svc:${var.tailscale_service_name}"
+  tailscale_service_url           = var.enable_tailscale ? "https://${var.tailscale_service_name}.${var.tailscale_tailnet_dns_name}" : null
+  tailscale_serve_config = jsonencode({
+    version = "0.0.1"
+    services = {
+      (local.tailscale_service_id) = {
+        endpoints = {
+          "tcp:443" = "http://127.0.0.1:9119"
+        }
+      }
+    }
+  })
+
+  network_cidrs = {
+    vnet = var.vnet_address_space
+    aca  = var.aca_subnet_prefix
+    pe   = var.pe_subnet_prefix
+  }
+
+  network_starts = {
+    for name, cidr in local.network_cidrs : name => sum([
+      for index, octet in split(".", cidrhost(cidr, 0)) : tonumber(octet) * pow(256, 3 - index)
+    ])
+  }
+
+  network_ends = {
+    for name, cidr in local.network_cidrs : name => local.network_starts[name] + pow(2, 32 - tonumber(split("/", cidr)[1])) - 1
+  }
 
   build_context = var.source_context_path != "" ? abspath(var.source_context_path) : "${var.hermes_source_repository}#${var.hermes_source_ref}"
 
   container_image = var.build_image_from_source ? "${azurerm_container_registry.hermes[0].login_server}/hermes-agent:${var.image_tag}" : var.public_image
-
-  dashboard_password = var.dashboard_password != "" ? var.dashboard_password : random_password.dashboard_password.result
 
   # Rendered gateway config, seeded into the container by an init container.
   config_yaml = templatefile("${path.module}/templates/config.yaml.tftpl", {
@@ -50,7 +70,7 @@ locals {
     { name = "HERMES_UID", value = "10000" },
     { name = "HERMES_GID", value = "10000" },
     { name = "HERMES_DASHBOARD", value = "1" },
-    { name = "HERMES_DASHBOARD_HOST", value = "0.0.0.0" },
+    { name = "HERMES_DASHBOARD_HOST", value = var.enable_public_ingress ? "0.0.0.0" : "127.0.0.1" },
     { name = "HERMES_DASHBOARD_PORT", value = "9119" },
     { name = "HERMES_DASHBOARD_BASIC_AUTH_USERNAME", value = var.dashboard_username },
     { name = "AZURE_FOUNDRY_BASE_URL", value = local.foundry_base_url },
@@ -60,23 +80,52 @@ locals {
     for k, v in var.gateway_env : { name = k, value = v }
   ])
 
-  # Secret env values, keyed by env var name.
-  secret_defs = merge(
+  # Key Vault secret names, keyed by the environment variable exposed to Hermes.
+  secret_names = merge(
     {
-      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD = local.dashboard_password
-      HERMES_DASHBOARD_BASIC_AUTH_SECRET   = random_password.dashboard_secret.result
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD = "hermes-dashboard-password"
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET   = "hermes-dashboard-signing-secret"
     },
-    var.gateway_secret_env,
+    var.gateway_secret_names,
   )
 
-  # Container App secret store: secret-name => value.
-  container_secrets = {
-    for name, val in local.secret_defs : lower(replace(name, "_", "-")) => val
-  }
+  normalized_secret_names = [
+    for env_name in keys(local.secret_names) : lower(replace(env_name, "_", "-"))
+  ]
+
+  all_container_secret_names = concat(
+    local.normalized_secret_names,
+    var.enable_tailscale ? [local.tailscale_container_secret_name] : [],
+  )
+
+  reserved_env_names = toset([
+    "HERMES_UID",
+    "HERMES_GID",
+    "HERMES_DASHBOARD",
+    "HERMES_DASHBOARD_HOST",
+    "HERMES_DASHBOARD_PORT",
+    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+    "AZURE_FOUNDRY_BASE_URL",
+    "AZURE_CLIENT_ID",
+  ])
+
+  # Container App secret store: normalized secret name => Key Vault reference.
+  container_secrets = merge(
+    {
+      for env_name, key_vault_name in local.secret_names : lower(replace(env_name, "_", "-")) => {
+        key_vault_secret_id = "${azurerm_key_vault.hermes.vault_uri}secrets/${key_vault_name}"
+      }
+    },
+    var.enable_tailscale ? {
+      (local.tailscale_container_secret_name) = {
+        key_vault_secret_id = "${azurerm_key_vault.hermes.vault_uri}secrets/${var.tailscale_oauth_client_secret_name}"
+      }
+    } : {},
+  )
 
   # Env entries that reference the secrets above.
   secret_env = [
-    for name, val in local.secret_defs : {
+    for name, key_vault_name in local.secret_names : {
       name        = name
       secret_name = lower(replace(name, "_", "-"))
     }
@@ -108,6 +157,38 @@ resource "azurerm_user_assigned_identity" "hermes" {
 }
 
 # =============================================================================
+# Dedicated Key Vault for Container App secrets
+# =============================================================================
+resource "azurerm_key_vault" "hermes" {
+  name                          = local.key_vault_name
+  resource_group_name           = azurerm_resource_group.hermes.name
+  location                      = azurerm_resource_group.hermes.location
+  tenant_id                     = data.azurerm_client_config.current.tenant_id
+  sku_name                      = "standard"
+  rbac_authorization_enabled    = true
+  purge_protection_enabled      = true
+  soft_delete_retention_days    = 90
+  public_network_access_enabled = true
+  tags                          = var.tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_role_assignment" "key_vault_secrets_user" {
+  scope                = azurerm_key_vault.hermes.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_user_assigned_identity.hermes.principal_id
+}
+
+resource "azurerm_role_assignment" "key_vault_secrets_officer" {
+  scope                = azurerm_key_vault.hermes.id
+  role_definition_name = "Key Vault Secrets Officer"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
+# =============================================================================
 # Microsoft Foundry (Azure AI Services) + model deployment
 # =============================================================================
 resource "azurerm_cognitive_account" "foundry" {
@@ -117,6 +198,7 @@ resource "azurerm_cognitive_account" "foundry" {
   kind                          = "AIServices"
   sku_name                      = "S0"
   custom_subdomain_name         = local.foundry_name
+  local_auth_enabled            = false
   public_network_access_enabled = true
   tags                          = var.tags
 }
@@ -183,10 +265,27 @@ resource "null_resource" "image_build" {
   }
 
   provisioner "local-exec" {
-    command = "az acr build --registry ${azurerm_container_registry.hermes[0].name} --image hermes-agent:${var.image_tag} --file Dockerfile ${local.build_context}"
-  }
+    command = <<-EOT
+      set -euo pipefail
+      command -v az >/dev/null 2>&1 || {
+        printf 'Azure CLI (az) is required to build the Hermes image.\n' >&2
+        exit 127
+      }
+      az acr build \
+        --registry "$ACR_NAME" \
+        --image "hermes-agent:$IMAGE_TAG" \
+        --file Dockerfile \
+        "$BUILD_CONTEXT"
+    EOT
 
-  depends_on = [azurerm_container_registry.hermes]
+    interpreter = ["/usr/bin/env", "bash", "-c"]
+
+    environment = {
+      ACR_NAME      = azurerm_container_registry.hermes[0].name
+      IMAGE_TAG     = var.image_tag
+      BUILD_CONTEXT = local.build_context
+    }
+  }
 }
 
 # =============================================================================
@@ -210,6 +309,23 @@ resource "azurerm_virtual_network" "hermes" {
   location            = azurerm_resource_group.hermes.location
   address_space       = [var.vnet_address_space]
   tags                = var.tags
+
+  lifecycle {
+    precondition {
+      condition = (
+        local.network_starts.aca >= local.network_starts.vnet &&
+        local.network_ends.aca <= local.network_ends.vnet &&
+        local.network_starts.pe >= local.network_starts.vnet &&
+        local.network_ends.pe <= local.network_ends.vnet
+      )
+      error_message = "aca_subnet_prefix and pe_subnet_prefix must be fully contained in vnet_address_space."
+    }
+
+    precondition {
+      condition     = local.network_ends.aca < local.network_starts.pe || local.network_ends.pe < local.network_starts.aca
+      error_message = "aca_subnet_prefix and pe_subnet_prefix must not overlap."
+    }
+  }
 }
 
 resource "azurerm_subnet" "aca" {
@@ -256,6 +372,10 @@ resource "azurerm_storage_account" "hermes" {
   public_network_access_enabled = true
   min_tls_version               = "TLS1_2"
   tags                          = var.tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_storage_share" "data" {
@@ -263,6 +383,10 @@ resource "azurerm_storage_share" "data" {
   storage_account_id = azurerm_storage_account.hermes.id
   enabled_protocol   = "NFS"
   quota              = var.state_share_quota_gb
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_storage_account_network_rules" "hermes" {
@@ -350,6 +474,53 @@ resource "azurerm_container_app" "hermes" {
   workload_profile_name        = "Consumption"
   tags                         = var.tags
 
+  lifecycle {
+    precondition {
+      condition     = !var.enable_public_ingress || var.allow_unrestricted_ingress || length(var.allowed_ingress_ips) > 0
+      error_message = "Set at least one allowed_ingress_ips CIDR, or explicitly set allow_unrestricted_ingress = true."
+    }
+
+    precondition {
+      condition     = !var.enable_public_ingress || !var.allow_unrestricted_ingress || length(var.allowed_ingress_ips) == 0
+      error_message = "allowed_ingress_ips must be empty when allow_unrestricted_ingress is true."
+    }
+
+    precondition {
+      condition     = var.enable_public_ingress || (!var.allow_unrestricted_ingress && length(var.allowed_ingress_ips) == 0)
+      error_message = "Public ingress settings must be disabled and allowed_ingress_ips empty when enable_public_ingress is false."
+    }
+
+    precondition {
+      condition     = var.enable_public_ingress || var.enable_tailscale
+      error_message = "Enable Tailscale before disabling Azure Container Apps ingress."
+    }
+
+    precondition {
+      condition     = !var.enable_tailscale || var.tailscale_tailnet_dns_name != ""
+      error_message = "tailscale_tailnet_dns_name is required when enable_tailscale is true."
+    }
+
+    precondition {
+      condition     = var.container_memory == format("%gGi", var.container_cpu * 2)
+      error_message = "container_memory must equal twice container_cpu for a supported Consumption workload combination."
+    }
+
+    precondition {
+      condition     = length(distinct(local.all_container_secret_names)) == length(local.all_container_secret_names)
+      error_message = "Secret environment names must remain unique after lowercasing and replacing underscores with hyphens."
+    }
+
+    precondition {
+      condition     = length(setintersection(toset(keys(var.gateway_env)), local.reserved_env_names)) == 0
+      error_message = "gateway_env cannot override a Terraform-managed environment variable."
+    }
+
+    precondition {
+      condition     = length(setintersection(toset(keys(var.gateway_env)), toset(keys(local.secret_names)))) == 0
+      error_message = "An environment variable cannot be declared in both gateway_env and gateway_secret_names."
+    }
+  }
+
   identity {
     type         = "UserAssigned"
     identity_ids = [azurerm_user_assigned_identity.hermes.id]
@@ -366,8 +537,9 @@ resource "azurerm_container_app" "hermes" {
   dynamic "secret" {
     for_each = local.container_secrets
     content {
-      name  = secret.key
-      value = secret.value
+      name                = secret.key
+      identity            = azurerm_user_assigned_identity.hermes.id
+      key_vault_secret_id = secret.value.key_vault_secret_id
     }
   }
 
@@ -399,6 +571,28 @@ resource "azurerm_container_app" "hermes" {
       }
     }
 
+    dynamic "init_container" {
+      for_each = var.enable_tailscale ? [1] : []
+      content {
+        name    = "tailscale-config"
+        image   = var.tailscale_image
+        cpu     = 0.25
+        memory  = "0.5Gi"
+        command = ["/bin/sh", "-c"]
+        args    = ["printf '%s' \"$TS_SERVE_CONFIG_JSON\" > /config/serve.json"]
+
+        env {
+          name  = "TS_SERVE_CONFIG_JSON"
+          value = local.tailscale_serve_config
+        }
+
+        volume_mounts {
+          name = "tailscale-config"
+          path = "/config"
+        }
+      }
+    }
+
     container {
       name   = "hermes"
       image  = local.container_image
@@ -424,36 +618,116 @@ resource "azurerm_container_app" "hermes" {
       }
     }
 
+    dynamic "container" {
+      for_each = var.enable_tailscale ? [1] : []
+      content {
+        name   = "tailscale"
+        image  = var.tailscale_image
+        cpu    = 0.25
+        memory = "0.5Gi"
+
+        env {
+          name        = "TS_AUTHKEY"
+          secret_name = local.tailscale_container_secret_name
+        }
+
+        env {
+          name  = "TS_EXTRA_ARGS"
+          value = "--advertise-tags=${var.tailscale_tag}"
+        }
+
+        env {
+          name  = "TS_HOSTNAME"
+          value = "${var.prefix}-aca"
+        }
+
+        env {
+          name  = "TS_USERSPACE"
+          value = "true"
+        }
+
+        env {
+          name  = "TS_SERVE_CONFIG"
+          value = "/config/serve.json"
+        }
+
+        env {
+          name  = "TS_ENABLE_HEALTH_CHECK"
+          value = "true"
+        }
+
+        env {
+          name  = "TS_LOCAL_ADDR_PORT"
+          value = "0.0.0.0:9002"
+        }
+
+        startup_probe {
+          transport               = "HTTP"
+          port                    = 9002
+          path                    = "/healthz"
+          interval_seconds        = 5
+          timeout                 = 2
+          failure_count_threshold = 60
+        }
+
+        liveness_probe {
+          transport               = "HTTP"
+          port                    = 9002
+          path                    = "/healthz"
+          interval_seconds        = 30
+          timeout                 = 5
+          failure_count_threshold = 3
+        }
+
+        volume_mounts {
+          name = "tailscale-config"
+          path = "/config"
+        }
+      }
+    }
+
     volume {
       name         = "data"
       storage_type = "NfsAzureFile"
       storage_name = azurerm_container_app_environment_storage.data.name
     }
-  }
 
-  ingress {
-    external_enabled = true
-    target_port      = 9119
-    transport        = "auto"
-
-    dynamic "ip_security_restriction" {
-      for_each = local.ingress_allow
+    dynamic "volume" {
+      for_each = var.enable_tailscale ? [1] : []
       content {
-        name             = ip_security_restriction.key
-        action           = "Allow"
-        ip_address_range = ip_security_restriction.value
+        name         = "tailscale-config"
+        storage_type = "EmptyDir"
       }
     }
+  }
 
-    traffic_weight {
-      latest_revision = true
-      percentage      = 100
+  dynamic "ingress" {
+    for_each = var.enable_public_ingress ? [1] : []
+    content {
+      external_enabled = true
+      target_port      = 9119
+      transport        = "auto"
+
+      dynamic "ip_security_restriction" {
+        for_each = local.ingress_allow
+        content {
+          name             = ip_security_restriction.key
+          action           = "Allow"
+          ip_address_range = ip_security_restriction.value
+        }
+      }
+
+      traffic_weight {
+        latest_revision = true
+        percentage      = 100
+      }
     }
   }
 
   depends_on = [
     azurerm_role_assignment.foundry_access,
     azurerm_role_assignment.acr_pull,
+    azurerm_role_assignment.key_vault_secrets_user,
     azurerm_private_endpoint.storage_file,
     azurerm_private_dns_zone_virtual_network_link.file,
     null_resource.image_build,
