@@ -1,0 +1,43 @@
+# Azure subscription ID to deploy into (`az account show --query id -o tsv`).
+subscription_id = "00000000-0000-0000-0000-000000000000"
+
+# Region (must offer the chosen model). gpt-5.5 is available in
+# eastus2, swedencentral, westus3, and eastus.
+location            = "eastus2"
+resource_group_name = "rg-hermes"
+prefix              = "hermes"
+
+# ---- Foundry model ---------------------------------------------------------
+model_name     = "gpt-5.5"
+model_version  = "2026-04-24"
+model_sku_name = "GlobalStandard"
+model_capacity = 50
+
+# ---- Image -----------------------------------------------------------------
+# false (default): pull the prebuilt public image (fast).
+# true: build Hermes from the configured Git repository via ACR.
+build_image_from_source = false
+# public_image = "docker.io/nousresearch/hermes-agent:latest"
+# image_tag               = "latest"
+# hermes_source_repository = "https://github.com/NousResearch/hermes-agent.git"
+# hermes_source_ref        = "v2026.8.3"
+# source_context_path      = "../hermes-agent" # optional local checkout override
+
+# ---- App access (macOS & iOS apps connect here) ----------------------------
+dashboard_username = "hermes"
+# Leave dashboard_password empty to auto-generate; read it afterwards with:
+#   terraform output -raw dashboard_password
+# dashboard_password = ""
+
+# ---- Optional messaging platform tokens (stored as Container App secrets) ---
+# gateway_secret_env = {
+#   TELEGRAM_BOT_TOKEN = "123456:abcdef"
+#   DISCORD_BOT_TOKEN  = "..."
+# }
+# gateway_env = {
+#   TELEGRAM_ALLOWED_USERS = "123,456"
+# }
+
+# ---- Runtime sizing --------------------------------------------------------
+container_cpu    = 2.0
+container_memory = "4Gi"
