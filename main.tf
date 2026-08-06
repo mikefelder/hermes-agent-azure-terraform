@@ -168,7 +168,7 @@ resource "azurerm_key_vault" "hermes" {
   rbac_authorization_enabled    = true
   purge_protection_enabled      = true
   soft_delete_retention_days    = 90
-  public_network_access_enabled = true
+  public_network_access_enabled = false
   tags                          = var.tags
 
   lifecycle {
@@ -329,11 +329,12 @@ resource "azurerm_virtual_network" "hermes" {
 }
 
 resource "azurerm_subnet" "aca" {
-  name                 = "aca-infra"
-  resource_group_name  = azurerm_resource_group.hermes.name
-  virtual_network_name = azurerm_virtual_network.hermes.name
-  address_prefixes     = [var.aca_subnet_prefix]
-  service_endpoints    = ["Microsoft.Storage"]
+  name                            = "aca-infra"
+  resource_group_name             = azurerm_resource_group.hermes.name
+  virtual_network_name            = azurerm_virtual_network.hermes.name
+  address_prefixes                = [var.aca_subnet_prefix]
+  service_endpoints               = ["Microsoft.Storage"]
+  default_outbound_access_enabled = false
 
   delegation {
     name = "aca"
@@ -352,6 +353,7 @@ resource "azurerm_subnet" "pe" {
   virtual_network_name              = azurerm_virtual_network.hermes.name
   address_prefixes                  = [var.pe_subnet_prefix]
   private_endpoint_network_policies = "Disabled"
+  default_outbound_access_enabled   = false
 }
 
 # =============================================================================
@@ -369,7 +371,7 @@ resource "azurerm_storage_account" "hermes" {
   account_replication_type      = "LRS"
   https_traffic_only_enabled    = false # NFS 4.1 does not use TLS
   shared_access_key_enabled     = false # policy: keyless only
-  public_network_access_enabled = true
+  public_network_access_enabled = false
   min_tls_version               = "TLS1_2"
   tags                          = var.tags
 
@@ -433,6 +435,45 @@ resource "azurerm_private_endpoint" "storage_file" {
   private_dns_zone_group {
     name                 = "file"
     private_dns_zone_ids = [azurerm_private_dns_zone.file.id]
+  }
+
+  tags = var.tags
+}
+
+# Key Vault public access is disabled by policy. This private DNS zone and
+# endpoint let the VNet-integrated Container Apps environment resolve Key Vault
+# references without traversing the public data-plane endpoint.
+resource "azurerm_private_dns_zone" "vault" {
+  name                = "privatelink.vaultcore.azure.net"
+  resource_group_name = azurerm_resource_group.hermes.name
+  tags                = var.tags
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "vault" {
+  name                  = "hermes-vault"
+  resource_group_name   = azurerm_resource_group.hermes.name
+  private_dns_zone_name = azurerm_private_dns_zone.vault.name
+  virtual_network_id    = azurerm_virtual_network.hermes.id
+  registration_enabled  = false
+  tags                  = var.tags
+}
+
+resource "azurerm_private_endpoint" "key_vault" {
+  name                = "${var.prefix}-pe-vault"
+  resource_group_name = azurerm_resource_group.hermes.name
+  location            = azurerm_resource_group.hermes.location
+  subnet_id           = azurerm_subnet.pe.id
+
+  private_service_connection {
+    name                           = "vault"
+    private_connection_resource_id = azurerm_key_vault.hermes.id
+    subresource_names              = ["vault"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "vault"
+    private_dns_zone_ids = [azurerm_private_dns_zone.vault.id]
   }
 
   tags = var.tags
@@ -728,6 +769,8 @@ resource "azurerm_container_app" "hermes" {
     azurerm_role_assignment.foundry_access,
     azurerm_role_assignment.acr_pull,
     azurerm_role_assignment.key_vault_secrets_user,
+    azurerm_private_endpoint.key_vault,
+    azurerm_private_dns_zone_virtual_network_link.vault,
     azurerm_private_endpoint.storage_file,
     azurerm_private_dns_zone_virtual_network_link.file,
     null_resource.image_build,

@@ -24,7 +24,7 @@ changes into an application fork.
 | Log Analytics workspace | Container logs |
 | VNet + subnets | VNet-injected environment (required for keyless NFS) + a private-endpoint subnet |
 | Premium FileStorage account + NFS share | Durable, keyless `/opt/data` (config, sessions, memory, SQLite) |
-| Private endpoint + private DNS zone | Reaches the NFS share privately (service endpoints are not honored for NFS) |
+| Private endpoints + private DNS zones | Reach the NFS share and Key Vault privately from the VNet |
 | Container Apps environment + Hermes app | Runs `gateway run` with the web/app server on port 9119 |
 | (optional) Tailscale sidecar | Advertises a stable `svc:hermes` HTTPS endpoint over the tailnet using userspace networking |
 | (optional) Container Registry | Only when building the cloned repo from source |
@@ -45,28 +45,22 @@ apps connect to (WebSocket at `/hermes/api/ws`), behind HTTPS basic auth.
 
 ## Terraform state
 
-The root module uses a partial `azurerm` backend with Microsoft Entra ID
-authentication. The environment-specific storage account and resource group are
-supplied during `terraform init`; the nonsecret container and state key are
-fixed in `backend.tf`. The state storage must be provisioned outside this root
-module because Terraform cannot safely create the storage account that holds
-its own state.
+The root module uses an explicit local backend at `terraform.tfstate`. State and
+backup files are ignored by Git. Treat them as sensitive because Terraform
+state can contain resource identifiers, generated values, and configuration
+data even when application secrets are stored separately in Key Vault.
 
-Use a dedicated, standard-namespace `StorageV2` account and private `tfstate`
-container with these controls:
+This mode is intended for one operator on one trusted workstation:
 
-- Shared-key access disabled; authenticate through Microsoft Entra ID only.
-- HTTPS-only traffic and TLS 1.2 or newer.
-- Blob versioning plus blob and container soft delete enabled.
-- Public network access disabled, or restricted to approved operator and CI
-  networks when a private endpoint is not yet available.
-- A resource lock on the state storage account.
-- `Storage Blob Data Contributor` assigned at container scope to each operator
-  or CI workload identity that runs Terraform.
+- Keep `terraform.tfstate` on encrypted local storage with restrictive file
+  permissions.
+- Back up the state before each plan or apply and after each successful apply.
+- Do not run Terraform for this deployment concurrently or from another
+  workstation. The local backend has no shared locking.
+- Do not delete the local state after uploading a copy. The uploaded blob is a
+  disaster-recovery snapshot, not an active Terraform backend.
 
-Set backend authentication and coordinates in the environment. None of these
-values are secrets, but keeping them outside source lets environments use
-separate state stores:
+Set provider authentication in the environment, then initialize normally:
 
 ```bash
 export ARM_SUBSCRIPTION_ID="00000000-0000-0000-0000-000000000000"
@@ -74,35 +68,40 @@ export ARM_TENANT_ID="00000000-0000-0000-0000-000000000000"
 export ARM_USE_AZUREAD=true
 export ARM_USE_CLI=true
 
-terraform init \
-  -backend-config="resource_group_name=rg-terraform-state" \
-  -backend-config="storage_account_name=replacewithstateaccount"
+terraform init
 ```
 
-For CI, use workload identity federation instead of Azure CLI authentication
-and set the backend's documented OIDC environment variables. Never use a
-storage access key, SAS token, client secret, or backend credential in a
-checked-in file or command-line argument.
-
-### Migrate existing local state
-
-Migration writes remote state. Before running it, stop all other Terraform
-operations, confirm the target container is empty, and make an ignored local
-backup:
+If this checkout was previously initialized with the AzureRM backend, switch
+the cached backend metadata to local without attempting a state migration:
 
 ```bash
-cp terraform.tfstate "terraform.tfstate.$(date +%Y%m%d%H%M%S).backup"
-
-terraform init -migrate-state \
-  -backend-config="resource_group_name=rg-terraform-state" \
-  -backend-config="storage_account_name=replacewithstateaccount"
+terraform init -reconfigure
+terraform state list
 ```
 
-Accept the migration prompt only after verifying the destination coordinates.
-Then run `terraform state list` and compare it with the backup before planning.
-Keep the backup until a reviewed remote-state plan shows no unexpected creates,
-replacements, or deletes. Azure Blob leases provide state locking; do not use
-`-lock=false` to bypass an active lock.
+### Back up local state to Azure Blob Storage
+
+After a successful apply, create a timestamped snapshot and checksum:
+
+```bash
+STATE_SNAPSHOT="terraform.tfstate.$(date -u +%Y%m%dT%H%M%SZ).backup"
+terraform state pull >"$STATE_SNAPSHOT"
+chmod 600 "$STATE_SNAPSHOT"
+shasum -a 256 "$STATE_SNAPSHOT" >"$STATE_SNAPSHOT.sha256"
+```
+
+Upload both files manually to the private `tfstate` container in storage account
+`satfstate58fbd60142ea`, using a unique blob path such as
+`manual-backups/hermes-agent/<timestamp>/`. Authenticate with Microsoft Entra
+ID; do not enable shared-key access or create a public container. Keep blob
+versioning and soft delete enabled.
+
+Before considering a snapshot valid, confirm both blobs are present and retain
+the local copy. A manual upload provides backup and recovery only: Terraform
+does not lock, read, or update that blob. For recovery, stop all Terraform
+activity, preserve the current local state, download a selected snapshot,
+verify its SHA-256 checksum, and run `terraform show` against it before any
+replacement of `terraform.tfstate`.
 
 ## Deploy
 
@@ -113,59 +112,85 @@ git clone https://github.com/mikefelder/hermes-agent-azure.git
 cd hermes-agent-azure
 cp terraform.tfvars.example terraform.tfvars
 # Export ARM_SUBSCRIPTION_ID as described above and review region/model settings.
-# Initialize the backend as described in "Terraform state" above.
+# Run terraform init; existing AzureRM-backend checkouts use init -reconfigure once.
 ```
 
 ### 2. Bootstrap the dedicated Key Vault
 
 Secret values are never accepted as Terraform variables or managed as
 `azurerm_key_vault_secret` resources, so they do not enter new Terraform state.
-Create the vault and the current operator's `Key Vault Secrets Officer` role
-first through a reviewed targeted plan:
+Create the vault, private endpoint/DNS path, and current operator's
+`Key Vault Secrets Officer` role first through a reviewed targeted plan:
 
 ```bash
 terraform plan \
   -target=azurerm_role_assignment.key_vault_secrets_officer \
+  -target=azurerm_private_endpoint.key_vault \
+  -target=azurerm_private_dns_zone_virtual_network_link.vault \
   -out=key-vault-bootstrap.tfplan
 terraform apply key-vault-bootstrap.tfplan
 
 KEY_VAULT_NAME="$(terraform output -raw key_vault_name)"
 ```
 
-Role assignments can take several minutes to propagate. Populate these required
-secrets using an approved secret-management workflow:
+Role assignments can take several minutes to propagate. The vault has public
+network access disabled, so the Azure portal and local data-plane commands will
+fail unless the operator has private VNet connectivity. When no VPN or jump host
+exists, use the disabled-by-default one-time Container Apps Job below. It runs
+inside the existing VNet, uses a dedicated temporary managed identity, and never
+places secret values in Terraform configuration or state.
+
+Populate these required secrets using the approved path:
 
 | Secret name | Purpose |
 |---|---|
 | `hermes-dashboard-password` | Dashboard basic-auth password |
 | `hermes-dashboard-signing-secret` | Dashboard session-signing secret |
 
-For an interactive one-time bootstrap, this pattern keeps literal values out of
-shell history. The Azure CLI operation changes Key Vault and should be reviewed
-before it is run:
+Review and apply only the three temporary resources:
 
 ```bash
-read -rsp "Dashboard password: " DASHBOARD_PASSWORD && printf '\n'
-az keyvault secret set \
-  --vault-name "$KEY_VAULT_NAME" \
-  --name hermes-dashboard-password \
-  --value "$DASHBOARD_PASSWORD" \
-  --output none
-unset DASHBOARD_PASSWORD
-
-DASHBOARD_SIGNING_SECRET="$(openssl rand -hex 48)"
-az keyvault secret set \
-  --vault-name "$KEY_VAULT_NAME" \
-  --name hermes-dashboard-signing-secret \
-  --value "$DASHBOARD_SIGNING_SECRET" \
-  --output none
-unset DASHBOARD_SIGNING_SECRET
+terraform plan \
+  -var='enable_secret_bootstrap=true' \
+  -target='azurerm_user_assigned_identity.secret_bootstrap[0]' \
+  -target='azurerm_role_assignment.secret_bootstrap[0]' \
+  -target='azurerm_container_app_job.secret_bootstrap[0]' \
+  -out=secret-bootstrap.tfplan
+terraform apply secret-bootstrap.tfplan
 ```
 
+Start the job. The helper accepts the dashboard password through a hidden local
+prompt, temporarily sends it to the job through Azure Resource Manager, and
+generates the signing secret inside Azure. It never prints either value:
+
+```bash
+python3 scripts/seed-key-vault-via-job.py seed
+python3 scripts/seed-key-vault-via-job.py status
+```
+
+Do not continue until `status` reports `Succeeded`. Then remove the temporary
+job secret before reviewing and applying the three-resource cleanup plan:
+
+```bash
+python3 scripts/seed-key-vault-via-job.py scrub
+terraform plan -destroy \
+  -var='enable_secret_bootstrap=true' \
+  -target='azurerm_container_app_job.secret_bootstrap[0]' \
+  -target='azurerm_role_assignment.secret_bootstrap[0]' \
+  -target='azurerm_user_assigned_identity.secret_bootstrap[0]' \
+  -out=secret-bootstrap-destroy.tfplan
+terraform apply secret-bootstrap-destroy.tfplan
+```
+
+Confirm Azure and `terraform state list` contain no `secret_bootstrap`
+resources. A successful execution exits only after both required Key Vault PUT
+operations complete. Operators with an approved private route may instead use
+their normal secret-management workflow from that network.
+
 The vault uses RBAC, purge protection, and a 90-day soft-delete retention
-period. It currently permits public network access so Azure Container Apps can
-resolve references. Restricting it to private connectivity requires a Key Vault
-private endpoint and DNS integration in a later hardening change.
+period. Public network access is disabled. The private endpoint and
+`privatelink.vaultcore.azure.net` zone let the VNet-integrated Container Apps
+environment resolve Key Vault references without exposing the data plane.
 
 ### 3. Configure Tailscale private access
 
@@ -197,7 +222,7 @@ Do not replace existing groups, grants, tag owners, or auto-approvers. Replace
     {
       "src": ["you@example.com"],
       "dst": ["svc:hermes"],
-      "ip": ["tcp:443"]
+      "ip": ["443"]
     }
   ]
 }
@@ -237,7 +262,13 @@ source control, or Terraform-managed resources.
 Store it in the dedicated Azure Key Vault using an interactive prompt:
 
 ```bash
-read -rsp "Tailscale OAuth client secret: " TAILSCALE_OAUTH_SECRET && printf '\n'
+trap 'stty echo' EXIT INT TERM
+printf 'Tailscale OAuth client secret: ' >&2
+stty -echo
+IFS= read -r TAILSCALE_OAUTH_SECRET
+stty echo
+trap - EXIT INT TERM
+printf '\n' >&2
 printf '%s' "$TAILSCALE_OAUTH_SECRET" | az keyvault secret set \
   --vault-name "$KEY_VAULT_NAME" \
   --name tailscale-oauth-client-secret \
@@ -397,10 +428,11 @@ verified:
 
 1. Rotate the dashboard password and signing secret in Key Vault.
 2. Confirm the Container App resolves the new versions and authentication works.
-3. Complete the encrypted remote-state migration described above.
-4. Retain local state backups only until the remote state and a no-surprise plan
-   are verified, then dispose of local copies according to your secret-handling
-   policy.
+3. Preserve the current authoritative local state and create a new timestamped,
+  checksummed Blob snapshot as described above.
+4. After a no-surprise plan confirms the migration is complete, dispose of only
+  the pre-migration backups that contain retired credentials according to your
+  secret-handling policy. Do not delete the current local state.
 
 ## Verify and operate
 
@@ -431,10 +463,10 @@ version in version control, then run `terraform fmt -check`, `terraform
 validate`, and a fresh saved plan. Apply only after the plan shows the expected
 in-place update and no unintended replacement or deletion.
 
-Do not copy an old state file over remote state, use `terraform state rm`, or
-select an older Container Apps revision behind Terraform's back. For a failed
-state migration, stop all Terraform activity and follow the migration backup
-procedure in this README before taking recovery action.
+Do not copy an old snapshot over current local state, use `terraform state rm`,
+or select an older Container Apps revision behind Terraform's back. For state
+recovery, stop all Terraform activity and follow the checksum and inspection
+procedure in this README before replacing any file.
 
 ## Notes & limits
 

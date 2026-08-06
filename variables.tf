@@ -308,6 +308,12 @@ variable "dashboard_username" {
   default     = "hermes"
 }
 
+variable "enable_secret_bootstrap" {
+  type        = bool
+  description = "Create the temporary VNet-hosted job used to seed required Key Vault secrets. Disable and destroy it immediately after use."
+  default     = false
+}
+
 # =============================================================================
 # Extra gateway environment (messaging platform config, etc.)
 # =============================================================================

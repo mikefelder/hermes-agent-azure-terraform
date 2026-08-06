@@ -63,6 +63,11 @@ output "key_vault_uri" {
   value       = azurerm_key_vault.hermes.vault_uri
 }
 
+output "secret_bootstrap_job_name" {
+  description = "Temporary Key Vault bootstrap job name, or null when disabled."
+  value       = try(azurerm_container_app_job.secret_bootstrap[0].name, null)
+}
+
 output "next_steps" {
   description = "What to do after apply."
   value       = <<-EOT

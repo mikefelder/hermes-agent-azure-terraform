@@ -23,14 +23,14 @@ This document tracks remediation of the Terraform and documentation review findi
 - Never recreate or destroy resources to recover from migration errors.
 - Source Azure subscription context from `ARM_SUBSCRIPTION_ID`; do not hardcode it.
 - Run `terraform validate` before any `terraform plan`.
-- Require explicit approval before state migration, `terraform plan`, `terraform apply`, Azure CLI changes, or other operations that can modify remote state.
+- Require explicit approval before `terraform plan`, `terraform apply`, Azure CLI changes, or other operations that can modify Azure resources.
 - Keep unrelated repository changes out of remediation commits.
 
 ## Work Items
 
 | ID | Priority | Status | Remediation | Acceptance criteria |
 |---|---|---|---|---|
-| REM-001 | High | Complete | Configure a secure Azure Storage backend and document local-to-remote state migration. | Backend uses Entra ID, state storage prerequisites and RBAC are documented, local state migration is explicit and reversible, state files remain ignored, and no secrets are committed. |
+| REM-001 | High | Superseded by REM-012 | Configure a secure Azure Storage backend and document local-to-remote state migration. | Historical implementation retained in the change log; the active design now uses local state and manual backup snapshots. |
 | REM-002 | High | Complete | Replace raw messaging secret values with Azure Key Vault references. | `gateway_secret_names` accepts only Key Vault secret names; Container Apps resolves versionless references with the user-assigned identity; required RBAC is explicit; dashboard credentials are populated out of band and never enter new Terraform state. |
 | REM-003 | High | Complete | Make ingress access secure by default and align documentation. | A deployment cannot silently expose ingress to all IPv4 addresses; CIDRs are validated; README and examples describe the exact default and the explicit opt-in for public access. |
 | REM-004 | High | Complete | Harden or remove the Terraform-driven ACR image build command. | No user-controlled value is directly interpolated into a shell command; paths with spaces work; Docker tags are validated; build failures are deterministic; unnecessary `null_resource` dependency behavior is removed. |
@@ -41,6 +41,8 @@ This document tracks remediation of the Terraform and documentation review findi
 | REM-009 | Medium | Complete | Update operational documentation. | README covers backend initialization, state migration, Key Vault setup, image updates, ingress exposure, validation, rollback, log inspection, and the requirement to run plan before apply without placing secrets on command lines. |
 | REM-010 | Medium | Complete | Complete static and executable validation. | `terraform fmt -check`, `terraform init -backend=false`, `terraform validate`, `terraform providers lock`, `tflint`, and repository secret/state checks pass. A reviewed `terraform plan` is offered separately and only run with approval using `ARM_SUBSCRIPTION_ID`. |
 | REM-011 | High | Complete | Add private Tailscale Service access with a staged public-ingress shutdown. | Terraform provides a digest-pinned userspace sidecar, ephemeral tagged identity, Key Vault-backed OAuth credential, stable Service output, health probes, and fail-safe ingress transition; README documents Tailscale administration, rollout, verification, and shutdown. |
+| REM-012 | High | Complete | Keep Terraform state local and use Azure Blob only for manual disaster-recovery snapshots. | The explicit local backend uses the ignored root state file; existing checkouts reconfigure without migration; documentation covers single-operator limits, timestamped checksummed snapshots, private Blob upload, and recovery safeguards. |
+| REM-013 | High | Complete | Keep Key Vault private-only while enabling Container Apps secret resolution and secure one-time seeding. | Terraform creates the private endpoint/DNS path and a disabled-by-default temporary job; the job seeds both required secrets through managed identity, then its password, write role, identity, and job are removed. |
 
 ## Execution Order
 
@@ -55,10 +57,10 @@ This document tracks remediation of the Terraform and documentation review findi
 
 ### Phase 2: State and secret architecture
 
-1. REM-001: add partial Azure backend configuration and migration documentation.
+1. REM-001: add partial Azure backend configuration and migration documentation (later superseded by REM-012).
 2. REM-002: add Key Vault references and identity RBAC.
-3. Do not migrate state or create backend/Key Vault resources without explicit approval.
-4. Validate locally with the backend disabled until backend parameters are confirmed.
+3. REM-012: restore an explicit local backend and document manual Azure Blob backup snapshots.
+4. Do not create Key Vault resources without explicit approval.
 
 ### Phase 3: Documentation and final verification
 
@@ -106,19 +108,40 @@ Record each command and result as work progresses.
 | `terraform plan` | Not run; approval and `ARM_SUBSCRIPTION_ID` required |
 | REM-011 Terraform validation and TFLint | Passed; sidecar, probes, `EmptyDir`, Key Vault reference, conditional ingress, and outputs are valid with AzureRM v4.81.0 |
 | REM-011 documentation review | Passed; Tailscale tag, OAuth, Service, policy, Key Vault, staged rollout, verification, and ingress shutdown are documented |
+| REM-012 local backend reconfiguration | Passed; `terraform init -reconfigure`, `terraform state list`, and `terraform validate` use the existing local state without Azure Blob access |
+| Key Vault bootstrap apply | Passed; vault and operator `Key Vault Secrets Officer` role exist, current Hermes revision remains healthy |
+| Key Vault data-plane preflight | Blocked; public access is disabled, no private endpoint exists yet, and the operator workstation has no private route |
+| REM-013 Terraform validation and TFLint | Passed; private endpoint, private DNS zone/link, and private-only vault configuration are valid |
+| REM-013 targeted plan | Passed; `key-vault-private-endpoint.tfplan` contains 3 additions, 0 changes, and 0 destroys |
+| REM-013 targeted apply | Passed; 3 resources added, 0 changed, and 0 destroyed; endpoint provisioning succeeded and its Key Vault connection is approved |
+| REM-013 live network verification | Passed; `hermes-kv-hfbdww` remains private-only with no IP rules, and private DNS maps it to `10.10.2.5` |
+| Post-REM-013 application verification | Passed; `hermes-app--393j8ai` remains healthy, provisioned, active, and receives 100% of traffic |
+| Post-REM-013 state backup | Passed; `terraform.tfstate.20260806T211201Z.backup` and SHA-256 sidecar created locally and ignored by Git |
+| REM-013 secret bootstrap execution | Passed; `hermes-secret-bootstrap-sw2am5p` completed with exit code 0 after both private Key Vault writes |
+| REM-013 secret scrub and cleanup | Passed; temporary job secret removed, then job, vault write role, and identity destroyed; Azure and Terraform state contain no bootstrap resources |
+| Post-bootstrap application verification | Passed; `hermes-app--393j8ai` remains healthy, provisioned, and receives 100% of traffic |
+| Post-bootstrap state backup | Passed; `terraform.tfstate.20260806T214015Z.backup` and SHA-256 sidecar created locally and ignored by Git |
+| Hermes runtime Key Vault role | Passed; `hermes-id` has vault-scoped `Key Vault Secrets User`; targeted apply added 1 resource with no changes or destroys |
+| Final Hermes rollout | Passed; `hermes-app` updated in place to the digest-pinned image and private Key Vault references; no Azure resource was replaced or destroyed |
+| Final application verification | Passed; `hermes-app--0000001` is healthy, provisioned, latest-ready, and receives 100% of traffic; the previous healthy revision remains active at 0% for rollback |
+| Final endpoint and security verification | Passed; HTTPS returned 200, ingress remains restricted to `139.94.119.28/32`, and Key Vault remains RBAC-enabled, deny-by-default, private-only, and connected through an approved private endpoint |
+| Final authenticated UI verification | Passed; operator confirmed the Hermes UI is reachable and login succeeds with the Key Vault-backed dashboard credentials |
+| Final Terraform convergence | Passed; a fresh full `terraform plan -detailed-exitcode` reported no changes |
+| Final state backup | Passed; `terraform.tfstate.20260806T214559Z.backup` and SHA-256 sidecar were created with private permissions, checksum-verified, and ignored by Git |
 
-## Decisions Needed Before Phase 2
+## Future Decisions
 
-- Backend resource names and Azure region.
-- Whether to use an existing state storage account or bootstrap a dedicated one outside this root module.
-- Identity or operator group that receives state-blob access.
-- Key Vault private-endpoint and DNS design for a future public-network-access hardening change.
+- Identity or operator group that may upload private state-backup blobs.
+- Durable operator path for future private Key Vault secret rotation, such as a
+  point-to-site VPN or approved jump host. The temporary job remains available
+  for reviewed one-time rotations without public vault access.
 
 ## Change Log
 
 - 2026-08-06: Initial remediation tracker created from the Terraform and documentation review.
 - 2026-08-06: REM-001 started; partial Entra-authenticated Azure Storage backend and migration guidance added. No state migration performed.
 - 2026-08-06: REM-001 completed locally. Provider and backend now share `ARM_SUBSCRIPTION_ID`; formatting, backend-disabled initialization, validation, and state hygiene checks passed.
+- 2026-08-06: REM-012 superseded REM-001 by operator decision. Terraform now uses the existing local state as authoritative; Azure Blob Storage is documented only as a manual, timestamped disaster-recovery backup destination. No state upload, plan, apply, or Azure mutation was run.
 - 2026-08-06: REM-002 started with a dedicated RBAC-enabled Key Vault design. Secret values are populated out of band and are not managed by Terraform.
 - 2026-08-06: REM-002 completed locally. Dedicated vault, least-privilege RBAC, versionless Container App references, staged bootstrap guidance, and legacy credential-rotation guidance added; no Azure changes executed.
 - 2026-08-06: REM-003 started; ingress now requires valid IPv4 allow rules or an explicit unrestricted-access opt-in.
@@ -136,3 +159,10 @@ Record each command and result as work progresses.
 - 2026-08-06: REM-010 local checks passed except `tflint`, which is not installed. No plan, backend migration, Azure CLI mutation, or apply was run.
 - 2026-08-06: REM-010 completed locally. TFLint v0.64.0 and AzureRM ruleset v0.32.0 passed after protecting durable resources from accidental destruction; all remediation items are complete.
 - 2026-08-06: REM-011 completed locally. Added a digest-pinned Tailscale userspace sidecar with an ephemeral tagged identity and stable `svc:hermes` endpoint, plus complete Tailscale admin and staged migration documentation. No plan, apply, Tailscale mutation, or Azure mutation was run.
+- 2026-08-06: Key Vault bootstrap applied successfully and a checksummed local state snapshot was created. Live verification found the vault private-only with no private endpoint, so the complete application plan was declared stale and not applied.
+- 2026-08-06: REM-013 added a Key Vault private endpoint and private DNS path. Static validation passed; deployment remains blocked until an approved operator network path can seed and verify the required secrets.
+- 2026-08-06: A temporary `139.94.119.28/32` Key Vault exception was attempted with operator approval. Azure policy restored disabled public access before data-plane access succeeded; no secret was created, and verification confirmed the temporary IP rule was removed.
+- 2026-08-06: Applied and verified REM-013's targeted private-connectivity plan: the private DNS zone, VNet link, and approved Key Vault private endpoint were added without changing or destroying existing resources. The current Hermes revision remained healthy. Required secrets are still absent and block the complete app rollout.
+- 2026-08-06: REM-013 completed. A temporary VNet-hosted Container Apps Job used a dedicated managed identity to create both required secrets through the private endpoint. Execution completed successfully, the temporary password was scrubbed, all three bootstrap resources and their privilege were destroyed, and the existing Hermes revision remained healthy.
+- 2026-08-06: Granted the existing Hermes runtime identity vault-scoped `Key Vault Secrets User`, then applied the reviewed final rollout. Revision `hermes-app--0000001` is healthy and latest-ready at 100% traffic with the digest-pinned image and private Key Vault references; Terraform converges with no changes, and the final local state snapshot is checksum-verified.
+- 2026-08-06: Final runtime acceptance completed. The operator confirmed the Hermes UI is reachable and authenticated login succeeds with the Key Vault-backed dashboard credentials.
