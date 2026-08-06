@@ -1,4 +1,4 @@
-# Hermes Agent on Azure
+# Terraform IaC for running Hermes Agent on Azure
 
 Terraform that runs the Hermes Agent container on **Azure Container Apps**, using
 **Microsoft Foundry** models for inference via **keyless Entra ID** (managed
@@ -468,6 +468,6 @@ procedure in this README before taking recovery action.
   `foundry_role_definition_names` only if that role exists in your tenant.
 - **GPT-5 / o-series models**: Hermes auto-routes these to the Responses API by
   name, so the default `gpt-5.5` works without changing `api_mode`. Newer
-  `gpt-5.6-*` variants are also available — set `model_name` / `model_version`
+  `gpt-5.6-*` variants are also available set `model_name` / `model_version`
   to switch.
 
