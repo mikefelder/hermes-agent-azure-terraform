@@ -4,6 +4,7 @@
 *.tfstate.*
 *.tfbackend
 *.tfplan
+tfplan
 crash.log
 crash.*.log
 terraform.tfvars
