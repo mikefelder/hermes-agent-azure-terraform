@@ -1,14 +1,17 @@
-# Seeded once by Terraform. Hermes may append runtime-detected
-# fields (e.g. context_length) on first boot; Terraform ignores changes to this
-# file after the initial upload so it never fights the running gateway.
+# Terraform migrates managed model settings when they change. Restarts preserve
+# runtime selections and unrelated settings in the persistent configuration.
 model:
   provider: azure-foundry
   base_url: ${base_url}
   api_mode: chat_completions
   auth_mode: entra_id
-  default: ${model_name}
+  default: ${jsonencode(model_name)}
   entra:
     scope: https://ai.azure.com/.default
+
+providers:
+  azure-foundry:
+    models: ${jsonencode(model_names)}
 
 database:
   # /opt/data is a persistent NFS Azure Files share; the rollback journal keeps

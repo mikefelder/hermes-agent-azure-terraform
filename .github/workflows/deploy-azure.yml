@@ -1,0 +1,219 @@
+name: Deploy Hermes to Azure
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Plan/build only, or deploy after approval
+        type: choice
+        options:
+          - plan
+          - infrastructure
+          - application-build
+          - application
+        default: plan
+        required: true
+      source_ref:
+        description: Full reviewed fork commit SHA, required for application operations
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-hermes-production
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  STATE_STORAGE_ACCOUNT: ${{ vars.STATE_STORAGE_ACCOUNT }}
+  STATE_RESOURCE_GROUP: tfstate-rg
+  STATE_CONTAINER: ${{ vars.STATE_CONTAINER }}
+  STATE_KEY: hermes-agent-azure-terraform/terraform.tfstate
+  ARM_USE_OIDC: "true"
+  ARM_USE_AZUREAD: "true"
+  npm_config_registry: https://registry.npmjs.org/
+  PIP_INDEX_URL: https://pypi.org/simple/
+  UV_DEFAULT_INDEX: https://pypi.org/simple/
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce deployment prerequisites
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          STATE_MIGRATED: ${{ vars.STATE_MIGRATED }}
+          STATE_LINEAGE: ${{ vars.STATE_LINEAGE }}
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "Run only from the reviewed main branch." >&2; exit 1; }
+          if [[ "$OPERATION" != "application-build" ]]; then
+            [[ "$STATE_MIGRATED" == "true" && -n "$STATE_LINEAGE" ]] || {
+              echo "State migration/network access is incomplete. No deployment is permitted." >&2
+              exit 1
+            }
+          fi
+          if [[ "$OPERATION" == application* ]]; then
+            [[ "$SOURCE_REF" =~ ^[a-f0-9]{40}$ ]] || { echo "A full source commit SHA is required." >&2; exit 1; }
+          fi
+
+  plan:
+    if: inputs.operation == 'plan' || inputs.operation == 'infrastructure'
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: azure-plan
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    outputs:
+      plan_sha256: ${{ steps.plan.outputs.sha256 }}
+      plan_blob: ${{ steps.plan.outputs.blob }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.15.0
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Open temporary state-network access
+        run: bash scripts/ci-state-network.sh open
+      - name: Verify recovered state and load private inputs
+        env:
+          TFVARS_JSON: ${{ secrets.TFVARS_JSON }}
+          STATE_LINEAGE: ${{ vars.STATE_LINEAGE }}
+        run: |
+          umask 077
+          mkdir -p .generated
+          az storage blob download --account-name "$STATE_STORAGE_ACCOUNT" --container-name "$STATE_CONTAINER" \
+            --name "$STATE_KEY" --file .generated/baseline.tfstate --auth-mode login -o none
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          state = json.loads(Path(".generated/baseline.tfstate").read_text())
+          if state["lineage"] != os.environ["STATE_LINEAGE"] or not state.get("resources"):
+              raise SystemExit("The backend is missing the recovered deployment state.")
+          inputs = json.loads(os.environ["TFVARS_JSON"])
+          if not isinstance(inputs, dict) or not inputs.get("key_vault_operator_object_id"):
+              raise SystemExit("The private Terraform inputs must pin the existing Key Vault operator.")
+          Path(".generated/ci.tfvars.json").write_text(json.dumps(inputs))
+          PY
+      - name: Initialize and validate
+        run: |
+          terraform init -input=false -lockfile=readonly
+          terraform fmt -check
+          terraform validate
+      - name: Create the plan and review summary
+        id: plan
+        run: |
+          umask 077
+          terraform plan -input=false -lock-timeout=5m -var-file=.generated/ci.tfvars.json \
+            -out=.generated/deployment.tfplan -no-color > .generated/plan.txt
+          terraform show -json .generated/deployment.tfplan > .generated/plan.json
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          plan = json.loads(Path(".generated/plan.json").read_text())
+          changes = [change for change in plan.get("resource_changes", [])
+                     if change["change"]["actions"] != ["no-op"]]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Terraform change review\n\n")
+              for change in changes:
+                  summary.write(f"- `{change['address']}`: {', '.join(change['change']['actions'])}\n")
+              if not changes:
+                  summary.write("No resource changes.\n")
+              summary.write("\nValues and raw state are not published to GitHub artifacts. "
+                            "For an infrastructure operation, the full plan is stored privately in the state container.\n")
+          digest = hashlib.sha256(Path(".generated/deployment.tfplan").read_bytes()).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"sha256={digest}\n")
+              output.write(f"blob=ci-plans/{os.environ['GITHUB_RUN_ID']}/{os.environ['GITHUB_RUN_ATTEMPT']}/deployment.tfplan\n")
+          PY
+      - name: Store the reviewed plan privately
+        if: inputs.operation == 'infrastructure'
+        env:
+          PLAN_BLOB: ${{ steps.plan.outputs.blob }}
+        run: |
+          az storage blob upload --account-name "$STATE_STORAGE_ACCOUNT" --container-name "$STATE_CONTAINER" \
+            --name "$PLAN_BLOB" \
+            --file .generated/deployment.tfplan --auth-mode login --overwrite false -o none
+      - name: Remove temporary state-network access
+        if: always()
+        run: bash scripts/ci-state-network.sh close
+
+  apply:
+    if: inputs.operation == 'infrastructure'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: azure-production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      PLAN_BLOB: ${{ needs.plan.outputs.plan_blob }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.15.0
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Open temporary state-network access
+        id: network
+        run: bash scripts/ci-state-network.sh open
+      - name: Download and verify the exact reviewed plan
+        env:
+          PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+        run: |
+          umask 077
+          mkdir -p .generated
+          az storage blob download --account-name "$STATE_STORAGE_ACCOUNT" --container-name "$STATE_CONTAINER" \
+            --name "$PLAN_BLOB" \
+            --file .generated/deployment.tfplan --auth-mode login -o none
+          printf '%s  .generated/deployment.tfplan\n' "$PLAN_SHA256" | sha256sum -c -
+          terraform init -input=false -lockfile=readonly
+      - name: Apply the approved plan with backend locking
+        run: terraform apply -input=false -lock-timeout=5m .generated/deployment.tfplan
+      - name: Remove the saved plan
+        if: always() && steps.network.outcome == 'success'
+        run: |
+          az storage blob delete --account-name "$STATE_STORAGE_ACCOUNT" --container-name "$STATE_CONTAINER" \
+            --name "$PLAN_BLOB" --auth-mode login -o none
+      - name: Remove temporary state-network access
+        if: always()
+        run: bash scripts/ci-state-network.sh close
+
+  application:
+    if: inputs.operation == 'application' || inputs.operation == 'application-build'
+    needs: preflight
+    permissions:
+      contents: read
+      id-token: write
+    uses: mikefelder/hermes-agent/.github/workflows/deploy-azure.yml@aaee0f774942dedff236c8ab6074b81de09a13b1
+    with:
+      source_ref: ${{ inputs.source_ref }}
+      deploy: ${{ inputs.operation == 'application' }}
