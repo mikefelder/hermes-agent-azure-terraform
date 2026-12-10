@@ -35,14 +35,14 @@ variable "tags" {
 # =============================================================================
 variable "model_name" {
   type        = string
-  description = "Model/deployment name. Hermes auto-routes gpt-5.x to the Responses API by name."
-  default     = "gpt-5.5"
+  description = "Primary OpenAI model/deployment name used as the Hermes default."
+  default     = "gpt-6.1-sol"
 }
 
 variable "model_version" {
   type        = string
   description = "Model version for the deployment."
-  default     = "2026-04-24"
+  default     = "2026-09-29"
 }
 
 variable "model_sku_name" {
@@ -57,13 +57,36 @@ variable "model_capacity" {
   default     = 50
 }
 
+variable "additional_model_deployments" {
+  type = map(object({
+    format   = string
+    version  = string
+    sku_name = optional(string, "GlobalStandard")
+    capacity = number
+  }))
+  description = "Additional Foundry models, keyed by model/deployment name. Non-OpenAI models also receive the managed-identity inference role."
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for name, model in var.additional_model_deployments :
+      can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", name)) &&
+      length(trimspace(model.format)) > 0 &&
+      length(trimspace(model.version)) > 0 &&
+      length(trimspace(model.sku_name)) > 0 &&
+      model.capacity > 0 && floor(model.capacity) == model.capacity
+    ])
+    error_message = "Additional deployments require a valid model name, non-empty format/version/SKU, and a positive integer capacity."
+  }
+}
+
 variable "foundry_role_definition_names" {
   type        = list(string)
   description = <<-EOT
     Built-in RBAC roles granted to the container's managed identity on the
     Foundry resource for keyless inference. "Cognitive Services OpenAI User"
-    covers gpt-5.x inference on the /openai/v1 endpoint. Add "Azure AI User"
-    only if that (newer) role exists in your tenant.
+    covers OpenAI inference on the /openai/v1 endpoint. Non-OpenAI deployments
+    automatically add "Cognitive Services User" for Foundry model inference.
   EOT
   default     = ["Cognitive Services OpenAI User"]
 }
@@ -71,20 +94,19 @@ variable "foundry_role_definition_names" {
 # =============================================================================
 # Container image
 # =============================================================================
-variable "build_image_from_source" {
+variable "create_container_registry" {
   type        = bool
   description = <<-EOT
-    true  = build the cloned repo's Dockerfile with `az acr build` into a
-            private ACR (self-contained, but the first build takes 20-40 min).
-    false = pull the prebuilt public image (fast). Default.
+    Provision the private ACR used by the application deployment workflow.
+    Terraform does not build or roll out Hermes application images.
   EOT
-  default     = false
+  default     = true
 }
 
 variable "public_image" {
   type        = string
-  description = "Digest-pinned prebuilt image used when build_image_from_source = false."
-  default     = "docker.io/nousresearch/hermes-agent@sha256:16788311e2fa3035456bdc1bafb8ec2b1777db64ebf020af9bb7eb73c3712c9e"
+  description = "Digest-pinned bootstrap image used when create_container_registry = false."
+  default     = "docker.io/nousresearch/hermes-agent@sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7"
 
   validation {
     condition     = can(regex("^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$", var.public_image))
@@ -94,8 +116,8 @@ variable "public_image" {
 
 variable "image_tag" {
   type        = string
-  description = "Tag used when building from source. Bump to force a rebuild."
-  default     = "v2026.8.3"
+  description = "Initial ACR image tag for creating an app. Subsequent images are owned by the application workflow."
+  default     = "git-468dd45ef8"
 
   validation {
     condition = (
@@ -106,34 +128,14 @@ variable "image_tag" {
   }
 }
 
-variable "source_context_path" {
+variable "key_vault_operator_object_id" {
   type        = string
-  description = "Optional local Hermes repo root to use as the Docker build context instead of the remote repository."
-  default     = ""
-}
-
-variable "hermes_source_repository" {
-  type        = string
-  description = "Hermes Agent Git repository used by ACR Tasks when building from source."
-  default     = "https://github.com/NousResearch/hermes-agent.git"
+  description = "Existing operator's Key Vault role assignee. Pin this in CI to avoid replacing it with the workflow identity."
+  default     = null
 
   validation {
-    condition     = can(regex("^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\\.git)?$", var.hermes_source_repository))
-    error_message = "hermes_source_repository must be an HTTPS GitHub repository URL."
-  }
-}
-
-variable "hermes_source_ref" {
-  type        = string
-  description = "Immutable release tag or full commit SHA of Hermes Agent to build."
-  default     = "v2026.8.3"
-
-  validation {
-    condition = (
-      can(regex("^(?:v[0-9][A-Za-z0-9._-]{0,126}|[a-f0-9]{40})$", var.hermes_source_ref)) &&
-      !contains(["main", "master", "latest"], lower(var.hermes_source_ref))
-    )
-    error_message = "hermes_source_ref must be an immutable v-prefixed release tag or full 40-character commit SHA."
+    condition     = var.key_vault_operator_object_id == null || can(regex("^[a-fA-F0-9-]{36}$", var.key_vault_operator_object_id))
+    error_message = "key_vault_operator_object_id must be an object ID or null."
   }
 }
 
@@ -314,6 +316,27 @@ variable "enable_secret_bootstrap" {
   default     = false
 }
 
+variable "enable_api_server" {
+  type        = bool
+  description = <<-EOT
+    Run Hermes' OpenAI-compatible API server on loopback and publish it over the
+    Tailscale Service on a second HTTPS port. Requires enable_tailscale and a
+    populated api_server_key_secret_name secret in the dedicated Key Vault.
+  EOT
+  default     = false
+}
+
+variable "api_server_key_secret_name" {
+  type        = string
+  description = "Key Vault secret holding the Hermes API_SERVER_KEY bearer token. Name only, never the value."
+  default     = "hermes-api-server-key"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9-]{1,127}$", var.api_server_key_secret_name))
+    error_message = "api_server_key_secret_name must be a valid Azure Key Vault secret name."
+  }
+}
+
 # =============================================================================
 # Extra gateway environment (messaging platform config, etc.)
 # =============================================================================
@@ -356,4 +379,63 @@ variable "gateway_secret_names" {
     ])) == length(var.gateway_secret_names)
     error_message = "gateway_secret_names keys must remain unique after lowercasing and replacing underscores with hyphens."
   }
+}
+
+variable "enable_voice" {
+  description = "Deploy the voice-character sidecar (Rocky/TARS web UI). Requires enable_api_server and enable_tailscale."
+  type        = bool
+  default     = false
+}
+
+variable "voice_image_tag" {
+  description = "Tag for the hermes-voice image built from ./voice into the ACR."
+  type        = string
+  default     = "v1"
+}
+
+variable "voice_chat_deployment" {
+  description = "Foundry deployment used for the fast conversational route (must already exist)."
+  type        = string
+  default     = "gpt-5.4-mini"
+}
+
+variable "voice_fish_api_key_secret_name" {
+  description = "Key Vault secret holding the fish.audio API key. Populate it out of band before enabling voice."
+  type        = string
+  default     = "fish-api-key"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9-]{1,127}$", var.voice_fish_api_key_secret_name))
+    error_message = "voice_fish_api_key_secret_name must be a valid Azure Key Vault secret name."
+  }
+}
+
+variable "voice_fish_model" {
+  description = "fish.audio TTS model header value."
+  type        = string
+  default     = "s1"
+}
+
+variable "voice_rocky_voice_id" {
+  description = "fish.audio reference voice ID for the Rocky persona."
+  type        = string
+  default     = "6dd07916890445e59c5f019ad0fc7879"
+}
+
+variable "voice_tars_voice_id" {
+  description = "fish.audio reference voice ID for the TARS persona."
+  type        = string
+  default     = "6a57e35f5c8244dbb5d012a3c434ec16"
+}
+
+variable "voice_serve_port" {
+  description = "Tailscale HTTPS port that serves the voice web UI."
+  type        = number
+  default     = 8444
+}
+
+variable "voice_source_dir" {
+  description = "Path (relative to this module) to the voice sidecar build context — the voice/ folder of the hermes-voice repo, cloned as a sibling by default."
+  type        = string
+  default     = "../hermes-voice/voice"
 }

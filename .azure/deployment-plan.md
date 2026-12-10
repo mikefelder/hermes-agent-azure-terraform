@@ -4,6 +4,12 @@
 
 **Complete**
 
+This is the historical remediation record. The later GitHub Actions setup
+supersedes local-backend and Terraform image-build instructions here; see
+[the current setup documentation](../docs/github-actions.md). State migration
+is blocked, the previous checkout's local state is still authoritative, and
+CI deployments remain disabled until migration/network access is verified.
+
 This document tracks remediation of the Terraform and documentation review findings for the `hermes-agent-azure` repository. No Azure resource changes, Terraform state migration, `terraform plan`, or `terraform apply` may run until explicitly approved.
 
 ## Goals

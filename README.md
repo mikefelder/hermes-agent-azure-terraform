@@ -7,10 +7,11 @@ stable, private HTTPS endpoint for macOS and iOS without exposing Hermes to the
 public internet.
 
 This repository intentionally contains only Azure infrastructure and deployment
-configuration. Hermes application source remains in
-[`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent), so
-upstream application updates can be consumed without merging infrastructure
-changes into an application fork.
+configuration. Hermes application source lives in the maintained
+[`mikefelder/hermes-agent`](https://github.com/mikefelder/hermes-agent) fork.
+Its `azure` branch carries narrowly scoped compatibility fixes and is kept in
+sync with [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent).
+Terraform deploys a reviewed, immutable fork commit; infrastructure stays here.
 
 ## What it provisions
 
@@ -19,7 +20,7 @@ changes into an application fork.
 | Resource group | Container for everything below |
 | User-assigned managed identity | Keyless auth to Foundry + ACR pull |
 | Dedicated Key Vault | Runtime secrets referenced by the Container App through managed identity |
-| Azure AI Services (Foundry) + model deployment | The LLM backend (e.g. `gpt-5.5`) |
+| Azure AI Services (Foundry) + model deployments | GPT-6.1 Sol by default, with optional Azure-hosted coding models |
 | Role assignment | `Cognitive Services OpenAI User` on Foundry, scoped to the identity |
 | Log Analytics workspace | Container logs |
 | VNet + subnets | VNet-injected environment (required for keyless NFS) + a private-endpoint subnet |
@@ -27,16 +28,79 @@ changes into an application fork.
 | Private endpoints + private DNS zones | Reach the NFS share and Key Vault privately from the VNet |
 | Container Apps environment + Hermes app | Runs `gateway run` with the web/app server on port 9119 |
 | (optional) Tailscale sidecar | Advertises a stable `svc:hermes` HTTPS endpoint over the tailnet using userspace networking |
+| (optional) Hermes API server | OpenAI-compatible `/v1/...` server on loopback `127.0.0.1:8642`, published only over Tailscale on port `8443` |
 | (optional) Container Registry | Only when building the cloned repo from source |
 
 The gateway runs the messaging gateway **and** the web server that the native
 apps connect to (WebSocket at `/hermes/api/ws`), behind HTTPS basic auth.
+
+The web dashboard and the API server are two different surfaces. Browsers and
+the dashboard WebSocket use port `443`; OpenAI-compatible API clients (the iOS
+app, OpenAI SDKs, `curl /v1/models`) must use port `8443` with an
+`Authorization: Bearer` key. Pointing an API client at `443` returns the
+dashboard login redirect, not JSON.
+
+## Architecture
+
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
+```mermaid
+flowchart LR
+  subgraph ClientAccess["Client access"]
+    Clients["macOS and iOS apps"]
+    Tailnet["Tailscale Service - recommended"]
+    PublicIngress["Restricted ACA ingress - optional"]
+  end
+
+  subgraph ContainerApps["Azure Container Apps environment - VNet integrated"]
+    Tailscale["Tailscale userspace sidecar"]
+    Gateway["Hermes gateway and web server"]
+    Bootstrap["One-time secret bootstrap job"]
+  end
+
+  subgraph PrivateServices["Private data plane"]
+    KeyVault[("Key Vault via private endpoint")]
+    FileShare[("Azure Files NFS via private endpoint")]
+  end
+
+  subgraph Inference["Microsoft Foundry"]
+    Foundry["Azure AI Services account"]
+    Model["Model deployment"]
+  end
+
+  subgraph Operations["Build and operations"]
+    Identity["User-assigned managed identity"]
+    Registry["Azure Container Registry - optional"]
+    Logs[("Log Analytics workspace")]
+  end
+
+  Clients -->|"private HTTPS and WebSocket"| Tailnet
+  Tailnet -->|"service routing"| Tailscale
+  Tailscale -->|"localhost port 9119"| Gateway
+  Tailscale -->|"localhost port 8642 - API server"| Gateway
+  Clients -.->|"optional public HTTPS"| PublicIngress
+  PublicIngress -->|"port 9119"| Gateway
+  Gateway -->|"keyless inference"| Model
+  Foundry -->|"hosts"| Model
+  Gateway -->|"secret references"| KeyVault
+  Gateway -->|"persistent opt data mount"| FileShare
+  Gateway -->|"container logs"| Logs
+  Bootstrap -.->|"one-time secret seeding"| KeyVault
+  Identity -.->|"authorizes inference"| Foundry
+  Identity -.->|"reads secrets"| KeyVault
+  Identity -.->|"pulls private image"| Registry
+  Registry -.->|"optional source build image"| Gateway
+```
+
+Key Vault and Azure Files expose no public data-plane path. The Container App
+reaches both through VNet private endpoints, while its user-assigned managed
+identity provides keyless authorization to Foundry, Key Vault, and optional ACR.
 
 ## Prerequisites
 
 - [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.6
 - [TFLint](https://github.com/terraform-linters/tflint) >= 0.46
 - [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli), logged in: `az login`
+- Python 3 for deployment and secret bootstrap helpers
 - Rights to create resources and assign roles in the subscription
 - Foundry model quota in the target region (check with `az cognitiveservices usage list -l <region>`)
 - For private access: a [Tailscale](https://tailscale.com/) tailnet, admin rights
@@ -45,74 +109,34 @@ apps connect to (WebSocket at `/hermes/api/ws`), behind HTTPS basic auth.
 
 ## Terraform state
 
-The root module uses an explicit local backend at `terraform.tfstate`. State and
-backup files are ignored by Git. Treat them as sensitive because Terraform
-state can contain resource identifiers, generated values, and configuration
-data even when application secrets are stored separately in Key Vault.
+The configuration now targets the Entra-authenticated Azure Blob backend in
+[backend.tf](backend.tf), with Blob lease locking. **Migration is blocked and
+has not been performed:** the existing account remains private-network-only.
+The recovered state in the previous trusted checkout is still authoritative;
+do not initialize an empty CI backend or run an apply from this checkout.
 
-This mode is intended for one operator on one trusted workstation:
+Keep local state snapshots encrypted and mode `600`. Once an approved network
+path exists, back up the authoritative state, check that the destination key is
+unused, and migrate from the checkout that owns that state. Compare lineage,
+serial, resource instances and outputs before enabling CI. Never treat a manual
+backup blob as the live backend or overwrite an existing destination blindly.
 
-- Keep `terraform.tfstate` on encrypted local storage with restrictive file
-  permissions.
-- Back up the state before each plan or apply and after each successful apply.
-- Do not run Terraform for this deployment concurrently or from another
-  workstation. The local backend has no shared locking.
-- Do not delete the local state after uploading a copy. The uploaded blob is a
-  disaster-recovery snapshot, not an active Terraform backend.
-
-Set provider authentication in the environment, then initialize normally:
-
-```bash
-export ARM_SUBSCRIPTION_ID="00000000-0000-0000-0000-000000000000"
-export ARM_TENANT_ID="00000000-0000-0000-0000-000000000000"
-export ARM_USE_AZUREAD=true
-export ARM_USE_CLI=true
-
-terraform init
-```
-
-If this checkout was previously initialized with the AzureRM backend, switch
-the cached backend metadata to local without attempting a state migration:
-
-```bash
-terraform init -reconfigure
-terraform state list
-```
-
-### Back up local state to Azure Blob Storage
-
-After a successful apply, create a timestamped snapshot and checksum:
-
-```bash
-STATE_SNAPSHOT="terraform.tfstate.$(date -u +%Y%m%dT%H%M%SZ).backup"
-terraform state pull >"$STATE_SNAPSHOT"
-chmod 600 "$STATE_SNAPSHOT"
-shasum -a 256 "$STATE_SNAPSHOT" >"$STATE_SNAPSHOT.sha256"
-```
-
-Upload both files manually to the private `tfstate` container in storage account
-`satfstate58fbd60142ea`, using a unique blob path such as
-`manual-backups/hermes-agent/<timestamp>/`. Authenticate with Microsoft Entra
-ID; do not enable shared-key access or create a public container. Keep blob
-versioning and soft delete enabled.
-
-Before considering a snapshot valid, confirm both blobs are present and retain
-the local copy. A manual upload provides backup and recovery only: Terraform
-does not lock, read, or update that blob. For recovery, stop all Terraform
-activity, preserve the current local state, download a selected snapshot,
-verify its SHA-256 checksum, and run `terraform show` against it before any
-replacement of `terraform.tfstate`.
+The configured CI path requires firewalled Blob access, private containers,
+disabled shared keys, and temporary runner-IP rules. A private-only runner path
+needs an approved runner/network change before the CI network helper can be
+adapted. See [GitHub Actions setup](docs/github-actions.md) for the deployment
+gate, authentication, approvals, and remaining prerequisites.
 
 ## Deploy
 
 ### 1. Configure Terraform
 
 ```bash
-git clone https://github.com/mikefelder/hermes-agent-azure.git
-cd hermes-agent-azure
+git clone https://github.com/mikefelder/hermes-agent-azure-terraform.git
+cd hermes-agent-azure-terraform
 cp terraform.tfvars.example terraform.tfvars
 # Export ARM_SUBSCRIPTION_ID as described above and review region/model settings.
-# Run terraform init; existing AzureRM-backend checkouts use init -reconfigure once.
+# Initialize only after the authoritative state has been migrated and verified.
 ```
 
 ### 2. Bootstrap the dedicated Key Vault
@@ -146,6 +170,7 @@ Populate these required secrets using the approved path:
 |---|---|
 | `hermes-dashboard-password` | Dashboard basic-auth password |
 | `hermes-dashboard-signing-secret` | Dashboard session-signing secret |
+| `hermes-api-server-key` | Bearer key for the OpenAI-compatible API server. Only when `enable_api_server = true` (see section 3.5) |
 
 Review and apply only the three temporary resources:
 
@@ -201,6 +226,16 @@ Each Container Apps revision registers an ephemeral, tagged node and advertises
 the stable `svc:hermes` Service. The Service address therefore remains stable
 when Azure replaces a revision.
 
+Azure Container Apps exposes Kubernetes-related environment metadata even
+though the sidecar must use ephemeral local state. Terraform therefore sets
+`TS_KUBE_SECRET` to an empty value explicitly. The sidecar starts
+`containerboot`, waits until `tailscale status --json` reports a `Running`
+backend, and only then runs `tailscale serve --service=svc:hermes`. Preserve
+this ordering: applying the Serve configuration before login completes can
+leave the node connected without an active Service endpoint. When
+`enable_api_server = true`, the sidecar applies a second Serve mapping that
+fronts the loopback API server on HTTPS port `8443`.
+
 #### 3.1 Add the tag and access policy
 
 Open [Access controls](https://login.tailscale.com/admin/acls) in the Tailscale
@@ -222,23 +257,25 @@ Do not replace existing groups, grants, tag owners, or auto-approvers. Replace
     {
       "src": ["you@example.com"],
       "dst": ["svc:hermes"],
-      "ip": ["443"]
+      "ip": ["tcp:443", "tcp:8443"]
     }
   ]
 }
 ```
 
 For multiple users, define a group such as `group:hermes-users` in the policy
-and use that group as the grant's `src`. Keep port `443` as the only permitted
-destination unless another protocol is deliberately added. Save the policy and
-resolve any validation errors before continuing.
+and use that group as the grant's `src`. Port `443` serves the web dashboard and
+port `8443` serves the OpenAI-compatible API server; omit `tcp:8443` when
+`enable_api_server` stays `false`, and add no other destination ports unless
+another protocol is deliberately added. Save the policy and resolve any
+validation errors before continuing.
 
 #### 3.2 Create the Tailscale Service
 
 1. Open [Services](https://login.tailscale.com/admin/services).
 2. Select **Advertise**, then **Define a Service**.
 3. Set the Service name to `hermes`. This creates `svc:hermes`.
-4. Add endpoint `tcp:443`.
+4. Add endpoint `tcp:443`, and `tcp:8443` when the API server is enabled.
 5. Optionally assign a descriptive service tag, then select **Add service**.
 
 The service receives a stable MagicDNS name of the form
@@ -259,24 +296,41 @@ Tailscale container exchanges it for ephemeral, tagged node credentials at
 startup. Do not put the OAuth secret in `terraform.tfvars`, shell arguments,
 source control, or Terraform-managed resources.
 
-Store it in the dedicated Azure Key Vault using an interactive prompt:
+Because the dedicated Key Vault has no public data-plane access, seed the OAuth
+secret by repeating the temporary Container Apps Job lifecycle from section 2.
+Review and apply only the three temporary resources:
 
 ```bash
-trap 'stty echo' EXIT INT TERM
-printf 'Tailscale OAuth client secret: ' >&2
-stty -echo
-IFS= read -r TAILSCALE_OAUTH_SECRET
-stty echo
-trap - EXIT INT TERM
-printf '\n' >&2
-printf '%s' "$TAILSCALE_OAUTH_SECRET" | az keyvault secret set \
-  --vault-name "$KEY_VAULT_NAME" \
-  --name tailscale-oauth-client-secret \
-  --file /dev/stdin \
-  --encoding utf-8 \
-  --output none
-unset TAILSCALE_OAUTH_SECRET
+terraform plan \
+  -var='enable_secret_bootstrap=true' \
+  -target='azurerm_user_assigned_identity.secret_bootstrap[0]' \
+  -target='azurerm_role_assignment.secret_bootstrap[0]' \
+  -target='azurerm_container_app_job.secret_bootstrap[0]' \
+  -out=tailscale-secret-bootstrap.tfplan
+terraform apply tailscale-secret-bootstrap.tfplan
+
+python3 scripts/seed-key-vault-via-job.py seed-tailscale
+python3 scripts/seed-key-vault-via-job.py status
 ```
+
+The helper prompts twice without echo and never prints the value. Do not
+continue until `status` reports `Succeeded`. Then scrub the temporary job secret
+and destroy all three temporary resources:
+
+```bash
+python3 scripts/seed-key-vault-via-job.py scrub
+terraform plan -destroy \
+  -var='enable_secret_bootstrap=true' \
+  -target='azurerm_container_app_job.secret_bootstrap[0]' \
+  -target='azurerm_role_assignment.secret_bootstrap[0]' \
+  -target='azurerm_user_assigned_identity.secret_bootstrap[0]' \
+  -out=tailscale-secret-bootstrap-destroy.tfplan
+terraform apply tailscale-secret-bootstrap-destroy.tfplan
+```
+
+Confirm Azure and `terraform state list` contain no `secret_bootstrap`
+resources before enabling the Tailscale sidecar. The OAuth client ID is not
+required by the container and must not be substituted for the client secret.
 
 Revoking the OAuth credential prevents future revisions from joining but does
 not remove an already connected node immediately. Revoke the credential and
@@ -304,6 +358,64 @@ allow_unrestricted_ingress = false
 
 The Tailscale image is pinned by digest in Terraform. Update that digest only
 after reviewing and verifying a specific upstream Tailscale release.
+
+#### 3.5 Enable the OpenAI-compatible API server
+
+The web dashboard on port `443` is a browser surface. API clients need Hermes'
+OpenAI-compatible API server, which Terraform binds to `127.0.0.1:8642` and
+publishes only through the Tailscale sidecar on HTTPS port `8443`. It is never
+reachable through the public Azure ingress.
+
+Seed the bearer key first. Generate a long random value locally, keep it in a
+password manager, and paste it at the hidden prompt. Repeat the temporary
+bootstrap-job lifecycle from section 2, using the `seed-api` action:
+
+```bash
+python3 -c 'import secrets; print("sk-hermes-" + secrets.token_urlsafe(32))'
+
+python3 scripts/seed-key-vault-via-job.py seed-api
+python3 scripts/seed-key-vault-via-job.py status
+python3 scripts/seed-key-vault-via-job.py scrub
+```
+
+Then enable the server. `enable_api_server` requires `enable_tailscale`, since
+the API server has no other reachable path:
+
+```hcl
+enable_api_server = true
+
+# Key Vault secret name only. Never put the key value in this file.
+api_server_key_secret_name = "hermes-api-server-key"
+```
+
+Re-applying with a different value in that Key Vault secret rotates the key on
+the next revision, and every API client must be updated at the same time.
+Confirm the Tailscale grant and Service endpoint include `tcp:8443` from
+sections 3.1 and 3.2, or the port fails closed at the tailnet.
+
+Order matters: seed the Key Vault secret and update the tailnet policy first,
+then run the full apply in section 4, then verify with section 5 step 4. A
+revision that references a Key Vault secret which does not yet exist fails to
+provision.
+
+To confirm which secrets exist without a private data-plane route, list them
+through the ARM management plane. It returns names and attributes only, never
+values, and is unaffected by the vault firewall. The response is paginated, so
+follow `nextLink`:
+
+```bash
+KV="$(terraform output -raw key_vault_name)"
+SUB="$(az account show --query id -o tsv)"
+URL="https://management.azure.com/subscriptions/$SUB/resourceGroups/$(terraform output -raw resource_group_name)/providers/Microsoft.KeyVault/vaults/$KV/secrets?api-version=2024-11-01"
+while [ -n "$URL" ] && [ "$URL" != "None" ]; do
+  az rest --method get --url "$URL" --query "value[].[name, properties.attributes.enabled]" -o tsv
+  URL="$(az rest --method get --url "$URL" --query nextLink -o tsv)"
+done
+```
+
+Skip the seeding above if `hermes-api-server-key` is already present. Secret
+values are deliberately unreadable from an unprivileged network location; verify
+the value functionally with section 5 step 4 instead.
 
 ### 4. Plan and deploy the complete stack
 
@@ -360,11 +472,27 @@ curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
   "$(terraform output -raw tailscale_service_url)"
 ```
 
-An HTTP `401` from the unauthenticated `curl` request is acceptable because it
-confirms that Tailscale routing and Hermes basic authentication are active. A
-DNS, timeout, or TLS error is not. Then connect the Hermes macOS or iOS app to
-the same URL with the configured dashboard credentials and confirm its
-WebSocket connection works.
+An HTTP `302` redirect to `/login` or an HTTP `401` from the unauthenticated
+request is acceptable because either confirms that Tailscale routing, TLS, and
+Hermes authentication are active. A DNS, timeout, or TLS error is not. Then
+connect the Hermes macOS or iOS app to the same URL with the configured
+dashboard credentials and confirm its WebSocket connection works.
+
+4. Verify the API surface separately. This step applies only after section 3.5
+   has been completed **and** a full `terraform apply` has run: `api_server_url`
+   is an output, so it does not exist in state until then, and querying it
+   earlier fails with `Output "api_server_url" not found`. The request must
+   return JSON, not a login redirect:
+
+```bash
+curl --silent --show-error --fail \
+  -H "Authorization: Bearer $HERMES_API_KEY" \
+  "$(terraform output -raw api_server_url)/v1/models"
+```
+
+Point the iOS app at `api_server_url` (the `:8443` URL), leave the username
+blank so it sends the key as a Bearer token, and enter the API key as the
+secret. The dashboard URL on port `443` is not a valid API base URL.
 
 Only after browser and native-client verification, disable the Azure endpoint:
 
@@ -388,21 +516,126 @@ terraform output -raw app_url
 
 ## Image options
 
-- **Default (`build_image_from_source = false`)** — pulls the public
-  `nousresearch/hermes-agent` image pinned to a verified SHA-256 manifest
-  digest. Fast; no ACR. Update `public_image` deliberately to adopt a new
-  release.
-- **Build from upstream (`build_image_from_source = true`)** — runs
-  `az acr build` against `hermes_source_repository#hermes_source_ref` and pushes
-  the result to a private ACR. `hermes_source_ref` must be a v-prefixed release
-  tag or full commit SHA, and `image_tag` cannot be `latest`. Set
-  `source_context_path` to a local Hermes checkout only when testing application
-  changes. The first build takes ~20-40 min (SQLite, Node, Playwright). Changing
-  either immutable version input creates a new Container Apps revision.
+- **Default (`create_container_registry = true`)** — provisions private ACR.
+  The application workflow builds a reviewed full fork SHA using public npm
+  and PyPI, pushes the image, and deploys its immutable digest after approval.
+  `image_tag` is only an initial image for creating a new app.
+- **Optional public bootstrap image (`create_container_registry = false`)** — pulls the public
+  `nousresearch/hermes-agent` image pinned to a verified SHA-256 manifest digest.
+  Fast; no ACR needed for Hermes. Verify that the image contains the required
+  compatibility fixes before using it: the retained public fallback predates
+  the fork's Azure GPT-6 reasoning/tool-routing fix.
 
-To update Hermes, verify the upstream release and image digest, change the
-immutable input in `terraform.tfvars`, and run the validation and saved-plan
-workflow above. Do not replace a pinned version with `main` or `latest`.
+Terraform owns infrastructure and app configuration; the application workflow
+owns the `hermes` and `seed-config` images. Terraform ignores changes to those
+two image fields so infrastructure updates do not roll back an application
+release. The `container_image` output reports the refreshed actual app image.
+The legacy Terraform image-build trigger is removed as state-only bookkeeping
+in the first reviewed plan; no ACR, model, app or storage is removed by that change.
+
+Migrate existing inputs from `build_image_from_source` to
+`create_container_registry`, and remove `hermes_source_repository`,
+`hermes_source_ref` and `source_context_path`. Preserve the existing Key Vault
+operator through `key_vault_operator_object_id` when using CI identities.
+To update application code, retain the fork's Azure compatibility fixes, publish
+the reviewed commit, and select it in the manual application workflow.
+Never deploy floating branch names or `latest`. See
+[GitHub Actions setup](docs/github-actions.md).
+
+## Model deployments and upgrades
+
+The primary model defaults to `gpt-6.1-sol`, version `2026-09-29`.
+`additional_model_deployments` adds selectable models to the same Foundry
+account; the example configuration includes `Kimi-K2.7-Code`, version
+`2026-06-12`, format `MoonshotAI`, using `GlobalStandard` capacity `50`.
+Kimi is currently Preview. This is Azure-hosted inference, not the separate
+Kimi Coding subscription API, and it needs no Kimi API key. The example also
+includes `gpt-5.4-mini`, version `2026-03-17`, for selectable chat and voice.
+
+These versions and available quota were verified for this deployment in
+`eastus2` on 2026-10-26. Verify availability and quota again before applying.
+Capacity `50` allocates 50,000 tokens/minute for each of these models.
+Existing deployments are not automatically adopted: import them into the
+matching Terraform resource address before applying a configuration that
+declares them. Other deployments are not removed.
+
+Changing `model_name` replaces the Terraform-managed primary deployment. The
+new primary and additional deployments are created before the Container App
+is updated; the previous primary is destroyed only after that update succeeds.
+That is control-plane completion, not a guarantee of runtime health: Azure can
+report `Succeeded` while the new revision is `ActivationFailed` and the old
+revision remains active. Verify that the target revision is `Healthy` and matches
+`latestReadyRevisionName`; do not treat a successful apply alone as rollout
+verification.
+Review the saved plan carefully: retiring GPT-5.5 must not replace the Foundry
+account, Container App, or durable storage. Back up persistent data before
+upgrading the application image. After rollout, verify both models through
+Hermes itself with reasoning enabled and an actual tool call, checking tool
+completion and the final answer. A plain provider reply or a healthy HTTP
+endpoint does not verify the agent's reasoning/tool transport.
+
+The init container uses `/opt/hermes/.venv/bin/python` and the application's
+`hermes_yaml` adapter (backed by ruamel.yaml). Older images without that adapter
+use their existing PyYAML installation and log the compatibility path. The image
+also contains a bare build-helper Python, so do not rely on an unqualified
+`python3`. No packages are installed at startup.
+
+The init container backs up an existing configuration to
+`/opt/data/config.yaml.pre-model-update`, then migrates only the managed model
+settings and `providers.azure-foundry.models` picker list. A changed default
+clears its old detected `context_length` so Hermes can resolve the new model's
+metadata. Other provider settings, terminal/database settings, sessions, and
+memory are preserved. A persistent marker prevents subsequent restarts from
+overwriting runtime model selections until Terraform's desired model settings
+change again. Invalid configuration or a failed write blocks startup rather
+than silently discarding settings.
+
+GPT-6.1 Sol is the default; Kimi is an alternative, not an automatic coding
+router. Use `/model azure-foundry` to select either deployed model. Existing
+sessions can retain their own model choice; switch sessions away from
+GPT-5.5 before retiring its deployment.
+
+Local checks for model and image configuration changes:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
+terraform fmt -check
+terraform validate
+terraform test -filter=tests/model_deployments.tftest.hcl
+tflint
+```
+
+The Terraform tests use mocked providers and do not contact or modify Azure.
+Use Terraform 1.15 or newer for these tests; the mock configuration uses
+plan-time overrides.
+
+## Voice character (Rocky / TARS)
+
+The optional voice sidecar adds a browser voice UI for the Rocky and TARS personas. Its source lives in a separate repo, **hermes-voice**, which also holds the local dev instructions, the latency spike, and the Home Assistant Voice PE (ESPHome) work. This repo keeps only the Terraform that builds and runs the sidecar next to Hermes.
+
+The sidecar follows a "fast voice / slow brain" split:
+
+- **Casual chat** goes straight to a small Foundry chat deployment (default `gpt-5.4-mini`).
+- **Agent work** is handed to Hermes over `http://127.0.0.1:8642`.
+- **Speech-to-text** uses Foundry through the app's managed identity; **text-to-speech** uses fish.audio.
+
+Enable it:
+
+1. Clone hermes-voice next to this repo (the default `voice_source_dir` is `../hermes-voice/voice`). Set `voice_source_dir` in `terraform.tfvars` if you clone it elsewhere.
+   ```text
+   hermes/
+   ├── hermes-agent-azure/   # this repo
+   └── hermes-voice/         # sidecar source (voice/)
+   ```
+2. Store the fish.audio **API** key in Key Vault. API credit is billed separately from fish.audio platform credit.
+   ```bash
+   az keyvault secret set --vault-name <kv-name> --name fish-api-key --value <key>
+   ```
+3. Make sure the chat deployment named by `voice_chat_deployment` exists in the Foundry account.
+4. Set `enable_voice = true` in `terraform.tfvars` and apply. `enable_api_server` and `enable_tailscale` must both be true.
+5. Open `terraform output voice_url` from a tailnet device (default `https://<tailscale-host>:8444`).
+
+The image is built in ACR from `voice_source_dir` and rebuilt when its files change (`.venv/`, `__pycache__/`, and `.env` are ignored). If transcription returns 401/403, give the app identity the `Cognitive Services User` role through `foundry_role_definition_names`. See the hermes-voice README for running the sidecar locally.
 
 ## Add a messaging platform
 
@@ -457,14 +690,14 @@ handle and retain it according to the same policy as other operational data.
 
 ## Rollback
 
-Rollback is a new reviewed Terraform change, not a manual state edit. Revert
-the offending configuration or restore the previously pinned image/source
-version in version control, then run `terraform fmt -check`, `terraform
-validate`, and a fresh saved plan. Apply only after the plan shows the expected
-in-place update and no unintended replacement or deletion.
+Infrastructure rollback is a new reviewed Terraform change, not a manual state
+edit: revert the offending configuration, validate, and review a fresh saved
+plan before applying. Application rollback uses the manual application workflow
+with the previous reviewed source SHA; it builds and deploys a pinned image after
+approval. Changing the bootstrap `image_tag` no longer rolls back an existing app.
 
 Do not copy an old snapshot over current local state, use `terraform state rm`,
-or select an older Container Apps revision behind Terraform's back. For state
+or switch revisions outside the shared deployment workflow. For state
 recovery, stop all Terraform activity and follow the checksum and inspection
 procedure in this README before replacing any file.
 
@@ -479,8 +712,8 @@ procedure in this README before replacing any file.
   **VNet-injected environment** and a **private endpoint** (service-endpoint
   firewall rules are not honored for the NFS data path), plus a private DNS
   zone so `<account>.file.core.windows.net` resolves to the private IP. The
-  init container seeds `config.yaml` only if missing, so restarts preserve
-  sessions, memory, and the SQLite DB.
+  init container seeds `config.yaml` when missing and migrates managed model
+  settings when requested, without replacing sessions, memory, or the SQLite DB.
 - **Foundry authentication**: local key authentication is disabled explicitly.
   The Container App uses its user-assigned managed identity and the declared
   Foundry RBAC roles; API keys are not a supported fallback.
@@ -488,6 +721,9 @@ procedure in this README before replacing any file.
   ephemeral `tag:hermes` node per revision. No Tailscale state is shared across
   revisions. `svc:hermes` supplies the stable client endpoint and automatically
   provisions tailnet HTTPS for the local `127.0.0.1:9119` proxy.
+  A fresh host's first HTTPS request can wait 30+ seconds for its ACME DNS
+  challenge. Allow `curl --connect-timeout 60 --max-time 90` when verifying TLS
+  immediately after a rollout.
 - **Ingress policy**: while `enable_public_ingress = true`, at least one valid
   IPv4 CIDR is required unless unrestricted access is explicitly enabled. Set
   `enable_public_ingress = false` only with Tailscale enabled; Terraform then
@@ -495,11 +731,10 @@ procedure in this README before replacing any file.
 - **External dependency**: Tailscale access depends on the Tailscale control
   plane and clients being connected to the tailnet. Keep Hermes basic auth as
   defense in depth, and test iOS VPN coexistence with any other required VPN.
-- **Foundry roles**: the default grants `Cognitive Services OpenAI User` (the
-  correct role for gpt-5.x inference). Add `Azure AI User` to
-  `foundry_role_definition_names` only if that role exists in your tenant.
-- **GPT-5 / o-series models**: Hermes auto-routes these to the Responses API by
-  name, so the default `gpt-5.5` works without changing `api_mode`. Newer
-  `gpt-5.6-*` variants are also available set `model_name` / `model_version`
-  to switch.
-
+- **Foundry roles**: the default grants `Cognitive Services OpenAI User`.
+  Adding a non-OpenAI model such as Kimi also grants `Cognitive Services User`
+  at the Foundry account scope for keyless inference across model publishers.
+- **Model transports**: keep the Foundry configuration on `chat_completions`;
+  the maintained fork selects Responses for GPT-6/6.1 and Chat Completions for
+  Kimi. Do not force the entire provider to Responses: Kimi rejects its
+  `reasoning.effort` parameter even though it accepts basic Responses calls.

@@ -1,24 +1,33 @@
-# Region (must offer the chosen model). gpt-5.5 is available in
-# eastus2, swedencentral, westus3, and eastus.
+# Region must offer the chosen models; verify model versions and quota first.
 location            = "eastus2"
 resource_group_name = "rg-hermes"
 prefix              = "hermes"
 
 # ---- Foundry model ---------------------------------------------------------
-model_name     = "gpt-5.5"
-model_version  = "2026-04-24"
+model_name     = "gpt-6.1-sol"
+model_version  = "2026-09-29"
 model_sku_name = "GlobalStandard"
 model_capacity = 50
 
+# Optional Azure-hosted models. Kimi is Preview and needs no subscription key.
+additional_model_deployments = {
+  "Kimi-K2.7-Code" = {
+    format   = "MoonshotAI"
+    version  = "2026-06-12"
+    capacity = 50
+  }
+  "gpt-5.4-mini" = {
+    format   = "OpenAI"
+    version  = "2026-03-17"
+    capacity = 50
+  }
+}
+
 # ---- Image -----------------------------------------------------------------
-# false (default): pull the prebuilt public image (fast).
-# true: build Hermes from the configured Git repository via ACR.
-build_image_from_source = false
-# public_image = "docker.io/nousresearch/hermes-agent@sha256:16788311e2fa3035456bdc1bafb8ec2b1777db64ebf020af9bb7eb73c3712c9e"
-# image_tag                = "v2026.8.3"
-# hermes_source_repository = "https://github.com/NousResearch/hermes-agent.git"
-# hermes_source_ref        = "v2026.8.3"
-# source_context_path      = "../hermes-agent" # optional local checkout override
+# Images are built/deployed by the application workflow, not Terraform.
+create_container_registry = true
+image_tag                 = "git-468dd45ef8" # bootstrap image only
+# public_image = "docker.io/nousresearch/hermes-agent@sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7"
 
 # ---- App access (macOS & iOS apps connect here) ----------------------------
 dashboard_username = "hermes"
@@ -32,6 +41,13 @@ tailscale_tag              = "tag:hermes"
 
 # Key Vault secret name only. Never put the OAuth secret value in this file.
 tailscale_oauth_client_secret_name = "tailscale-oauth-client-secret"
+
+# OpenAI-compatible API server for API clients (iOS app, OpenAI SDKs).
+# Binds to 127.0.0.1:8642 and is published only over Tailscale on port 8443.
+# Requires enable_tailscale, a tcp:8443 grant + Service endpoint in the tailnet
+# policy, and the Key Vault secret below populated out of band.
+enable_api_server          = false
+api_server_key_secret_name = "hermes-api-server-key"
 
 # Keep restricted ACA ingress during the first Tailscale rollout. Set false
 # only after the Tailscale HTTPS and WebSocket paths have been verified.
@@ -56,3 +72,9 @@ allow_unrestricted_ingress = false
 # ---- Runtime sizing --------------------------------------------------------
 container_cpu    = 2.0
 container_memory = "4Gi"
+
+# Voice character sidecar (Rocky / TARS). Requires enable_api_server and enable_tailscale,
+# plus a fish.audio API key stored in Key Vault as "fish-api-key".
+# enable_voice          = true
+# voice_serve_port      = 8444
+# voice_chat_deployment = "gpt-5.4-mini"
